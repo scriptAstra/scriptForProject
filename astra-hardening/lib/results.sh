@@ -27,5 +27,5 @@ results_summary() {
 }
 
 results_ok() {
-    (( ${RESULT_COUNT[FAIL]:-0} + ${RESULT_COUNT[ERROR]:-0} == 0 ))
+    (( ${RESULT_COUNT[FAIL]:-0} + ${RESULT_COUNT[ERROR]:-0} + ${RESULT_COUNT[SKIP]:-0} == 0 ))
 }

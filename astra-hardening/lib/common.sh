@@ -15,9 +15,12 @@ os_version() {
 is_x86() { [[ $(uname -m) == x86_64 ]]; }
 
 backup_file() {
-    [[ -e $1 ]] || return 0
+    [[ -e $1 || -L $1 ]] || return 0
+    [[ $1 == /* && $1 != *'/../'* ]] || return 1
     BACKUP_DIR="$BACKUP_ROOT/$RUN_ID"
-    mkdir -p "$BACKUP_DIR" && (cd / && cp -a --parents -- "${1#/}" "$BACKUP_DIR/")
+    mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR" || return 1
+    [[ -e $BACKUP_DIR/${1#/} || -L $BACKUP_DIR/${1#/} ]] && return 0
+    (cd / && cp -a --parents -- "${1#/}" "$BACKUP_DIR/")
 }
 
 conf_set_first() {
@@ -36,8 +39,8 @@ wheel_has_members() {
 perm_check() {
     local mask=$1 lister=$2 f rc=0
     while IFS= read -r f; do
-        f=$(readlink -f -- "$f") || continue
         [[ -e $f ]] || continue
+        [[ ! -L $f ]] || { log_warn "символьная ссылка не обрабатывается: $f"; rc=1; continue; }
         [[ -d $f && -k $f ]] && continue
         if (( 8#$(stat -c %a -- "$f") & 8#$mask )); then
             log_warn "права $(stat -c %a -- "$f"): $f"
@@ -50,12 +53,13 @@ perm_check() {
 perm_apply() {
     local mask=$1 lister=$2 f cur new rc=0
     while IFS= read -r f; do
-        f=$(readlink -f -- "$f") || continue
         [[ -e $f ]] || continue
+        [[ ! -L $f ]] || { log_warn "символьная ссылка не обрабатывается: $f"; rc=1; continue; }
         [[ -d $f && -k $f ]] && continue
-        cur=$(stat -c %a -- "$f")
+        cur=$(stat -c %a -- "$f") || { rc=1; continue; }
         (( 8#$cur & 8#$mask )) || continue
         new=$(printf '%o' $(( 8#$cur & ~8#$mask )))
+        backup_metadata "$f" || { rc=1; continue; }
         if chmod "$new" -- "$f"; then
             log_info "chmod $new (было $cur): $f"
         else
@@ -69,8 +73,8 @@ perm_apply() {
 owner_check() {
     local lister=$1 f rc=0
     while IFS= read -r f; do
-        f=$(readlink -f -- "$f") || continue
         [[ -f $f ]] || continue
+        [[ ! -L $f ]] || { log_warn "символьная ссылка не обрабатывается: $f"; rc=1; continue; }
         if (( $(stat -c %u -- "$f") >= 1000 )); then
             log_warn "владелец $(stat -c %U -- "$f"): $f"
             rc=1
@@ -82,9 +86,10 @@ owner_check() {
 owner_apply() {
     local lister=$1 f rc=0
     while IFS= read -r f; do
-        f=$(readlink -f -- "$f") || continue
         [[ -f $f ]] || continue
+        [[ ! -L $f ]] || { log_warn "символьная ссылка не обрабатывается: $f"; rc=1; continue; }
         (( $(stat -c %u -- "$f") >= 1000 )) || continue
+        backup_metadata "$f" || { rc=1; continue; }
         if chown root -- "$f"; then
             log_info "chown root: $f"
         else
@@ -94,3 +99,16 @@ owner_apply() {
     done < <("$lister")
     return $rc
 }
+
+# Metadata-only journal for chmod/chown operations; no recursive content copies.
+backup_metadata() {
+    local f=$1 mode uid gid
+    read -r mode uid gid < <(stat -c '%a %u %g' -- "$f") || return 1
+    mkdir -p "$BACKUP_ROOT/$RUN_ID" && chmod 700 "$BACKUP_ROOT/$RUN_ID" || return 1
+    printf '%q\t%s\t%s\t%s\n' "$f" "$mode" "$uid" "$gid" >> "$BACKUP_ROOT/$RUN_ID/metadata.tsv"
+}
+
+policy_tool() { python3 "$BASE_DIR/lib/policy_edit.py" "$@"; }
+
+# The approved local policy is specified by the operator, not guessed.
+valid_local_name() { [[ $1 =~ ^[a-z_][a-z0-9_-]{0,30}$ ]]; }

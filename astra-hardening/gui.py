@@ -14,7 +14,7 @@ MODULES = {'network':'Сеть','time':'Время','ssh':'SSH','password':'Па
 class Window:
     def __init__(self, root):
         self.root = root
-        root.title('Astra Hardening — настройка ВС ОС')
+        root.title('Astra Hardening 2026.12.19-rc2 — настройка ВС ОС')
         root.geometry('840x600')
         self.events = queue.Queue()
         self.busy = False
@@ -43,13 +43,13 @@ class Window:
             messagebox.showwarning('Выбор модулей', 'Выберите хотя бы один модуль.'); return
         if os.geteuid() != 0:
             messagebox.showerror('Права доступа', 'Для запуска ядра требуются права администратора. См. README.'); return
-        if apply and not messagebox.askyesno('Подтверждение', 'Настройки ОС будут изменены. Продолжить только на тестовой ВМ со снимком?'):
+        if apply and not messagebox.askyesno('Подтверждение', 'Применяются настройки рабочего профиля. Подтвердите проверенный консольный доступ и возможность восстановления (снимок ВМ). Рискованные операции требуют отдельных разрешений в reference.conf. Продолжить?'):
             return
         self.busy = True
         self.check.configure(state='disabled'); self.apply.configure(state='disabled')
         self.log.configure(state='normal'); self.log.delete('1.0','end'); self.log.configure(state='disabled')
         self.status.set('Выполняется…')
-        args = ['bash', str(BASE/'main.sh'), '-e', '-m', ','.join(modules)] + (['-a'] if apply else [])
+        args = ['bash', str(BASE/'main.sh'), '-e', '-m', ','.join(modules)] + (['-a', '-C'] if apply else [])
         threading.Thread(target=self.worker, args=(args,), daemon=True).start()
 
     def worker(self, args):
@@ -69,7 +69,7 @@ class Window:
             else:
                 self.busy = False
                 self.check.configure(state='normal'); self.apply.configure(state='normal')
-                self.status.set({0:'Завершено без FAIL/ERROR.', 1:'Завершено: есть несоответствия или ошибки применения.', 2:'Ошибка запуска или формирования отчёта.'}.get(value, f'Код завершения: {value}') + ' Пути файлов указаны в журнале.')
+                self.status.set({0:'Завершено без FAIL/ERROR/SKIP.', 1:'Завершено: есть несоответствия, пропуски или ошибки применения.', 2:'Ошибка запуска или формирования отчёта.'}.get(value, f'Код завершения: {value}') + ' Пути файлов указаны в журнале.')
         self.root.after(100, self.poll)
 
     def close(self):

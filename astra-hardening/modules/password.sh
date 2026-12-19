@@ -5,7 +5,15 @@ password_empty_read() {
     if [[ -z $users ]]; then printf 'none\n'; else paste -sd, <<< "$users"; fi
 }
 password_empty_apply() {
-    local u rc=0
+    local u rc=0 listed
+    # Refuse the entire change if any empty-password account lacks explicit approval.
+    while IFS= read -r u; do
+        [[ -n $u ]] || continue
+        listed=no
+        local approved
+        for approved in "${LOCK_EMPTY_USERS[@]}"; do [[ $approved == "$u" ]] && listed=yes; done
+        [[ $listed == yes && $u != root ]] || { log_error "УЗ $u не внесена в LOCK_EMPTY_USERS"; return 1; }
+    done < <(password_empty_users)
     backup_file /etc/shadow || return 1
     while IFS= read -r u; do
         [[ -n $u ]] || continue
@@ -74,9 +82,82 @@ password_pam_feature_read() {
     [[ -r $conf ]] || return 1
     if grep -Ev '^[[:space:]]*(#|$)' "$conf" | grep -Eq "$pattern"; then printf 'configured\n'; else printf 'not-configured\n'; fi
 }
+# Astra SE 1.8 uses pam_pwquality/pam_pwhistory; apply only to a reviewed stack.
+pam_library_present() {
+    local f
+    for f in /lib/security/"$1" /lib/*/security/"$1" /usr/lib/security/"$1" /usr/lib/*/security/"$1"; do
+        [[ -f $f ]] && return 0
+    done
+    return 1
+}
+password_history_read() {
+    local out
+    out=$(policy_tool history-read /etc/pam.d/common-password "${POLICY_PAM_HISTORY:-4}") || return 1
+    [[ $out == 'ok: '* ]] && printf 'remember=%s enforce_for_root use_authtok\n' "${POLICY_PAM_HISTORY:-4}" || printf '%s\n' "$out"
+}
+password_history_apply() {
+    pam_library_present pam_pwhistory.so || { log_error 'pam_pwhistory.so отсутствует'; return 1; }
+    backup_file /etc/pam.d/common-password || return 1
+    policy_tool history-apply /etc/pam.d/common-password "${POLICY_PAM_HISTORY:-4}" >>"$LOG_FILE" 2>&1
+}
+password_quality_read() {
+    local out
+    out=$(policy_tool quality-read /etc/pam.d/common-password) || return 1
+    [[ $out == 'ok: '* ]] && printf 'соответствует ПАР-01–09\n' || printf '%s\n' "$out"
+}
+password_quality_apply() {
+    pam_library_present pam_pwquality.so || pam_library_present pam_cracklib.so || return 1
+    backup_file /etc/pam.d/common-password || return 1
+    policy_tool quality-apply /etc/pam.d/common-password >>"$LOG_FILE" 2>&1
+}
+password_lockout_read() {
+    local out
+    out=$(policy_tool lockout-read /etc/pam.d/common-auth "$1") || return 1
+    if [[ $out == 'ok: '* ]]; then
+        case $1 in deny) echo 5;; unlock_time) echo 900;; even_deny_root) echo yes;; esac
+    else printf '%s\n' "$out"; fi
+}
+password_lockout_context_ok() {
+    [[ ${VM_CONSOLE_CONFIRMED:-no} == yes && ${SSH_ALT_ADMIN_CONFIRMED:-no} == yes && -n ${POLICY_ADMIN_USER:-} && $POLICY_ADMIN_USER != root ]] || return 1
+    valid_local_name "$POLICY_ADMIN_USER" || return 1
+    id -nG "$POLICY_ADMIN_USER" 2>/dev/null | tr ' ' '\n' | grep -qx astra-admin
+}
+password_lockout_apply() {
+    password_lockout_context_ok || { log_error 'PAM: альтернативная административная УЗ не подтверждена'; return 1; }
+    pam_library_present pam_faillock.so || return 1
+    backup_file /etc/pam.d/common-auth || return 1
+    policy_tool lockout-apply /etc/pam.d/common-auth "${PAM_GLOBAL_LOCKOUT_APPROVED:-no}" >>"$LOG_FILE" 2>&1
+}
+password_delay_read() {
+    awk '$1=="auth" && $0 !~ /^[[:space:]]*#/ && $0 ~ /pam_faildelay[.]so/ {for(i=1;i<=NF;i++) if($i=="delay=3000000") ok=1} END{print ok?"3":"не подтверждено"}' /etc/pam.d/common-auth
+}
+password_inactive_read() { useradd -D | awk -F= '$1=="INACTIVE" {print $2}'; }
+password_inactive_apply() {
+    backup_file /etc/default/useradd || return 1
+    useradd -D -f "${POLICY_PASS_INACTIVE:-30}"
+}
+
 module_password_run() {
-    probe_apply '2.1.1(а,б)' 'Учётные записи с пустым паролем' none password_empty_read password_empty_apply \
-        'Проверьте список УЗ и их назначение; автоматическая блокировка требует LOCK_EMPTY_PASSWORD_ACCOUNTS=yes и предварительной проверки альтернативного доступа.' gated
+    local quality_approval=${ENABLE_PAM_APPLY:-no} history_approval=${ENABLE_PAM_APPLY:-no} lockout_approval=${ENABLE_PAM_LOCKOUT_APPLY:-no}
+    # Check installed modules and transformation of the actual stack before changing it.
+    if [[ $MODE == apply && $quality_approval == yes ]]; then
+        if ! { pam_library_present pam_pwquality.so || pam_library_present pam_cracklib.so; } || ! policy_tool quality-plan /etc/pam.d/common-password >>"$LOG_FILE" 2>&1; then
+            log_warn '[ПАР-01–09] предварительная проверка PAM не пройдена; конфигурация качества не изменяется'
+            quality_approval=no
+        fi
+        if ! pam_library_present pam_pwhistory.so || ! policy_tool history-plan /etc/pam.d/common-password "${POLICY_PAM_HISTORY:-4}" >>"$LOG_FILE" 2>&1; then
+            log_warn '[ПАР-10] отсутствует модуль истории или неподдерживаемый порядок PAM; конфигурация истории не изменяется'
+            history_approval=no
+        fi
+    fi
+    if [[ $MODE == apply && $lockout_approval == yes ]]; then
+        if ! password_lockout_context_ok || ! pam_library_present pam_faillock.so || ! policy_tool lockout-plan /etc/pam.d/common-auth "${PAM_GLOBAL_LOCKOUT_APPROVED:-no}" >>"$LOG_FILE" 2>&1; then
+            log_warn '[ПАР-15/16/18] предварительная проверка стека или альтернативного административного доступа не пройдена; блокировка не меняется'
+            lockout_approval=no
+        fi
+    fi
+    probe_reviewed "${LOCK_EMPTY_PASSWORD_ACCOUNTS:-no}" '2.1.1(а,б)' 'Учётные записи с пустым паролем' none password_empty_read password_empty_apply \
+        'Проверьте список УЗ и их назначение; автоматическая блокировка требует LOCK_EMPTY_PASSWORD_ACCOUNTS=yes и предварительной проверки альтернативного доступа.' auto
 
     # Baseline values below are project defaults, not universal FSTEC requirements.
     # An operator must reconcile them with the comparison table and approved policy.
@@ -91,10 +172,13 @@ module_password_run() {
             "password_policy_read $key" "password_login_defs_apply $key $target" \
             'Проверьте /etc/login.defs и политику организации. Изменение влияет на значения по умолчанию для новых учётных записей, но не меняет сроки существующих паролей.' auto
     done
-    probe 'PWD-PAM-QUALITY' 'PAM: проверка сложности новых паролей' configured \
-        'password_pam_feature_read quality' 'Согласуйте политику сложности и настройте PAM через штатный механизм Astra Linux; не переписывайте common-password автоматически.'
-    probe 'PWD-PAM-HISTORY' 'PAM: история паролей' configured \
-        'password_pam_feature_read history' 'Проверьте pam_pwhistory и допустимую глубину истории по принятому эталону.'
-    probe 'PWD-PAM-LOCKOUT' 'PAM: ограничение неудачных попыток' configured \
-        'password_pam_feature_read lockout' 'Проверьте PAM common-auth, пороги блокировки и совместимость с Astra Linux; ручная настройка с резервной копией и консольным доступом.'
+    probe_reviewed "$quality_approval" 'PWD-PAM-QUALITY' 'ПАР-01–09: сложность паролей PAM' 'соответствует ПАР-01–09' \
+        password_quality_read password_quality_apply 'Требования minlen=12, credits=-1, difok=2, usercheck/gecoscheck и enforce_for_root. Изменение только после проверки стека и консоли.' auto
+    probe_reviewed "$history_approval" 'PWD-PAM-HISTORY' 'ПАР-10: история паролей PAM' "remember=${POLICY_PAM_HISTORY:-4} enforce_for_root use_authtok" \
+        password_history_read password_history_apply 'Проверить наличие pam_pwhistory.so и корректность стека; после изменения отдельно испытать смену пароля на тестовой УЗ. pam-auth-update может пересоздать файл.' auto
+    probe_reviewed "$lockout_approval" 'ПАР-15' 'PAM: число неудачных попыток' 5 'password_lockout_read deny' password_lockout_apply 'Настройка только уже существующего поддерживаемого стека faillock; проверить восстановительный доступ.' auto
+    probe_reviewed "$lockout_approval" 'ПАР-16' 'PAM: счётчик действует для root' yes 'password_lockout_read even_deny_root' password_lockout_apply 'Проверить восстановительный доступ до включения блокировки root.' auto
+    probe 'ПАР-17' 'PAM: задержка после неудачной попытки (сек)' 3 password_delay_read 'Подтвердить штатную настройку задержки и фактическое поведение на стенде.'
+    probe_reviewed "$lockout_approval" 'ПАР-18' 'PAM: время разблокировки (сек)' 900 'password_lockout_read unlock_time' password_lockout_apply 'Проверить параметры faillock и испытать блокировку на тестовой УЗ.' auto
+    probe_apply 'ПАР-14' 'Неактивность после истечения пароля (новые УЗ)' "${POLICY_PASS_INACTIVE:-30}" password_inactive_read password_inactive_apply 'Для существующих УЗ используйте только согласованный перечень MANAGED_USERS; см. модуль users.' auto
 }

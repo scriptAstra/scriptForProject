@@ -6,7 +6,14 @@ report_generate() {
         echo "Дата:  $(date '+%F %T')"
         echo "Узел:  $(hostname)"
         echo "ОС:    $(os_version)"
+        echo "Версия средства: ${PROJECT_VERSION:-legacy}"
+        echo "SHA-256 выбранного профиля: $(sha256sum "$CONFIG_FILE" | cut -d' ' -f1)"
+        echo "SHA-256 базового эталона: $(sha256sum "$BASE_DIR/config/reference.conf" | cut -d' ' -f1)"
+        echo "Модули: ${RUN_MODULES:-не указано}"
         echo "Режим: $MODE"
+        echo "Предварительная проверка: $(basename "${PREFLIGHT_FILE:-не-сформирована}")"
+        echo "Контрольные суммы исходников: $(basename "${MANIFEST_FILE:-не-сформированы}")"
+        echo "Время до формирования отчётов (сек): ${RUN_ELAPSED_SECONDS:-не-измерено}"
         echo
         awk -F'\t' '{c[$3]++} END {for (s in c) printf "%s=%d ", s, c[s]; print ""}' "$RESULTS_FILE"
         echo
@@ -21,7 +28,10 @@ report_generate() {
             awk -F'\t' '$3=="ERROR" {print $1, $2, $4, $8}' "$LOG_DIR/apply_$RUN_ID.tsv"
         fi
     } >"$REPORT_FILE" || return 1
-    awk -F'\t' '$3=="FAIL" || $3=="ERROR"' "$RESULTS_FILE" >"$ERRORS_FILE"
+    awk -F'\t' '$3=="FAIL" || $3=="ERROR"' "$RESULTS_FILE" >"$ERRORS_FILE" || return 1
+    if [[ $MODE == apply ]]; then
+        awk -F'\t' 'BEGIN{OFS=FS} $3=="ERROR"{$4="[apply] " $4; print}' "$LOG_DIR/apply_$RUN_ID.tsv" >>"$ERRORS_FILE" || return 1
+    fi
 }
 
 comparison_generate() {

@@ -18,12 +18,23 @@ req_run() {
         return 1
     fi
     log_info "[$id] применение: $desc"
-    if $app && $chk; then
+    if ! $app; then
+        log_error "[$id] не удалось применить: $desc; см. подробности журнала"
+        result_add "$id" ERROR "$desc (применение не выполнено)" "$object" "$expected" "$actual" "$advice"
+        return 1
+    fi
+    if $chk; then
+        if [[ -n $reader ]]; then
+            actual=$($reader) || { result_add "$id" ERROR "$desc" "$object" "$expected" "не удалось повторно считать" "$advice"; return 1; }
+        fi
         result_add "$id" FIXED "$desc" "$object" "$expected" "$actual" "$advice"
         return 0
     fi
-    log_error "[$id] не удалось применить: $desc"
-    result_add "$id" ERROR "$desc" "$object" "$expected" "$actual" "$advice"
+    if [[ -n $reader ]]; then
+        actual=$($reader) || { result_add "$id" ERROR "$desc (ошибка повторного чтения)" "$object" "$expected" "не удалось считать" "$advice"; return 1; }
+    fi
+    log_warn "[$id] после применения соответствие не достигнуто: $desc"
+    result_add "$id" FAIL "$desc (после применения не соответствует)" "$object" "$expected" "$actual" "$advice"
     return 1
 }
 

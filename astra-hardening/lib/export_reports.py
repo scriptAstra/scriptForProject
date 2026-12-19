@@ -59,6 +59,9 @@ def export(directory, run_id, mode):
     reports = [('compliance', 'Несоответствия и рекомендации', RESULT_HEADER,
                 [r for r in read_tsv(directory / f'results_{run_id}.tsv', RESULT_HEADER) if r[2] in ('FAIL', 'ERROR', 'SKIP')])]
     if mode == 'apply':
+        phase = directory / f'apply_{run_id}.tsv'
+        if phase.is_file():
+            reports.append(('application', 'Результаты фазы применения', RESULT_HEADER, read_tsv(phase, RESULT_HEADER)))
         reports.append(('comparison', 'Сравнение параметров до и после настройки', COMPARISON_HEADER,
                         read_tsv(directory / f'comparison_{run_id}.tsv', COMPARISON_HEADER, True)))
     for name, title, header, rows in reports:
