@@ -8,26 +8,27 @@ time_ntp_enabled_read() {
     printf '%s\n' "$out"
 }
 time_ntp_enable() {
-    [[ -n ${POLICY_NTP_SERVER:-} && ${NTP_SOURCE_REVIEWED:-no} == yes ]] || return 1
+    # ВРМ-02 is independent from ВРМ-01: enable the existing NTP client
+    # configuration without inventing or replacing the organization's server.
     timedatectl set-ntp true
 }
 module_time_run() {
-    # Standard ВРМ-01: no automatic use of unapproved NTP sources.
-    local ntp_approval=${ENABLE_TIME_APPLY:-no}
-    if [[ -z ${POLICY_NTP_SERVER:-} || ${NTP_SOURCE_REVIEWED:-no} != yes ]]; then
-        ntp_approval=no
-    fi
-    probe_reviewed "$ntp_approval" TIME-NTP 'Включена сетевая синхронизация времени' yes time_ntp_enabled_read time_ntp_enable \
-        'Укажите согласованный POLICY_NTP_SERVER и подтвердите уже настроенные источники NTP_SOURCE_REVIEWED=yes; без них не включать NTP автоматически.' auto
+    probe_reviewed "${ENABLE_TIME_APPLY:-no}" TIME-NTP 'Включена сетевая синхронизация времени' yes time_ntp_enabled_read time_ntp_enable \
+        'Таблица 9, ВРМ-02: timedatectl set-ntp true. Источник организации проверяется отдельно по ВРМ-01.' auto
     probe XLSX-260 'Часы синхронизированы с источником времени' yes time_sync_read \
          'Убедитесь в доступности утверждённого NTP-источника; синхронизация не гарантируется одной командой timedatectl set-ntp true. Учитывайте задержку после включения.'
     probe_reviewed "${ENABLE_TIME_APPLY:-no}" 'ВРМ-04' 'RTC хранит UTC' no time_rtc_read time_rtc_apply 'Проверить влияние изменения аппаратных часов на журналирование.' auto
     if [[ -n ${POLICY_TIMEZONE:-} ]]; then
         probe_reviewed "${ENABLE_TIME_APPLY:-no}" 'ВРМ-03' 'Единый часовой пояс' "$POLICY_TIMEZONE" time_zone_read time_zone_apply 'Часовой пояс должен быть согласован организацией.' auto
-    else req_skip 'ВРМ-03' 'Часовой пояс' 'POLICY_TIMEZONE не задан'; fi
+    else
+        result_add 'ВРМ-03' REVIEW 'Часовой пояс не задан в эталоне' 'timedatectl' 'значение из утверждённого профиля организации' "$(time_zone_read 2>/dev/null || echo неизвестно)" 'Указать часовой пояс в config/reference.conf; программа не подменяет эталон текущим значением системы.'
+    fi
     if [[ -n ${POLICY_NTP_SERVER:-} ]]; then
         probe 'ВРМ-01' 'Текущий источник времени' "$POLICY_NTP_SERVER" time_source_read 'Настроить утверждённый сервер штатным механизмом chrony/systemd-timesyncd; проверить источник после синхронизации.'
-    else req_skip 'ВРМ-01' 'Доверенный сервер времени' 'POLICY_NTP_SERVER не задан'; fi
+    else
+        result_add 'ВРМ-01' REVIEW 'Доверенный сервер времени не задан' 'NTP source' 'адрес из эталона организации' "$(time_source_read 2>/dev/null || echo неизвестно)" 'Указать утверждённый NTP-адрес в config/reference.conf; не принимать неизвестный публичный сервер за доверенный.'
+    fi
+    result_add 'ВРМ-05' REVIEW 'Периодичность синхронизации времени' 'fly-admin-time' 'не реже одного раза в 6 часов' 'требуется ручная проверка' 'Проверить расширенные настройки fly-admin-time согласно таблице 9.'
 }
 
 time_rtc_read() { timedatectl show -p LocalRTC --value; }

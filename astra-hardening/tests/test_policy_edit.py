@@ -46,18 +46,14 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(p.lockout_read(AUTH,'deny')[0]); new=p.lockout_transform(AUTH)
         for key in ('deny','unlock_time','even_deny_root'): self.assertTrue(p.lockout_read(new,key)[0])
         self.assertEqual(new,p.lockout_transform(new)); self.assertIn('[success=1 default=bad]',new)
-    def test_lockout_rejects_missing_or_individual(self):
-        for data in ('auth required pam_unix.so\n',AUTH.replace('preauth','preauth per_user')):
-            with self.assertRaises(p.PolicyError): p.lockout_transform(data)
-    def test_reviewed_vendor_global_lockout(self):
-        data=AUTH.replace('preauth deny','preauth per_user deny').replace('authfail deny','authfail per_user deny')
-        # The fixture contains the exact vendor per_user option; default rejects migration.
-        self.assertIn('per_user',data)
-        with self.assertRaises(p.PolicyError): p.lockout_transform(data)
-        new=p.lockout_transform(data,allow_global=True)
-        self.assertNotIn('per_user',new)
+    def test_lockout_rejects_missing_stack(self):
+        with self.assertRaises(p.PolicyError): p.lockout_transform('auth required pam_unix.so\n')
+    def test_vendor_per_user_lockout_is_preserved(self):
+        data=AUTH.replace('preauth deny','preauth per_user deny').replace('authfail deny','authfail per_user deny').replace('authsucc deny','authsucc per_user deny')
+        new=p.lockout_transform(data)
+        self.assertEqual(new.count('per_user'),3)
         for k in ('deny','unlock_time','even_deny_root'): self.assertTrue(p.lockout_read(new,k)[0])
-        self.assertEqual(p.lockout_transform(new,allow_global=True),new)
+        self.assertEqual(p.lockout_transform(new),new)
         self.assertIn('[success=1 default=bad]',new)
     def test_readonly_pam_plan(self):
         import subprocess, sys
@@ -88,6 +84,31 @@ class PolicyTests(unittest.TestCase):
     def test_su(self):
         self.assertFalse(p.su_read(SU)); new=p.su_transform(SU); self.assertTrue(p.su_read(new)); self.assertEqual(p.su_transform(new),new)
         self.assertLess(new.index('pam_wheel.so'),new.index('@include common-auth'))
+    def test_faildelay_insert_update_and_idempotence(self):
+        old='auth required pam_unix.so\n'
+        new=p.faildelay_transform(old)
+        self.assertIn('auth required pam_faildelay.so delay=3000000',new)
+        self.assertEqual(p.faildelay_transform(new),new)
+        updated=p.faildelay_transform(new.replace('delay=3000000','delay=1000000'))
+        self.assertIn('delay=3000000',updated)
+        self.assertEqual(updated.count('pam_faildelay.so'),1)
+    def test_afick_required_paths_insert_and_idempotence(self):
+        old='# Afick config\n/etc\n'
+        new=p.afick_paths_transform(old)
+        for path in p.AFICK_REQUIRED_PATHS: self.assertIn(path+'\n',new)
+        self.assertEqual(p.afick_paths_transform(new),new)
+    def test_fstab_passno_only_local_filesystems(self):
+        old='# fstab\nUUID=root / ext4 defaults 0 0\nUUID=home /home ext4 defaults 0 0\nserver:/share /mnt nfs defaults 0 0\nswap none swap sw 0 0\n'
+        new=p.fstab_passno_transform(old)
+        self.assertIn('UUID=root\t/\text4\tdefaults\t0\t1',new)
+        self.assertIn('UUID=home\t/home\text4\tdefaults\t0\t2',new)
+        self.assertIn('server:/share /mnt nfs defaults 0 0',new)
+        self.assertIn('swap none swap sw 0 0',new)
+    def test_fstab_vartmp_options(self):
+        old='UUID=tmp /var/tmp ext4 defaults 0 2\n'
+        new=p.fstab_vartmp_transform(old)
+        self.assertIn('noexec,nodev,nosuid',new)
+        self.assertEqual(p.fstab_vartmp_transform(new),new)
     def test_shell_blocks_and_limits(self):
         new=p.shell_block_transform('# profile\n','umask'); self.assertIn('umask 077',new); self.assertEqual(p.shell_block_transform(new,'umask'),new)
         with self.assertRaises(p.PolicyError): p.shell_block_transform('umask 022\n','umask')
@@ -97,7 +118,8 @@ class PolicyTests(unittest.TestCase):
     def test_atomic_preserves_metadata_and_refuses_symlink(self):
         with tempfile.TemporaryDirectory() as d:
             f=Path(d)/'pam'; f.write_text(PASSWORD); f.chmod(0o640); os.setxattr(f,'user.ahat-test',b'fixture')
-            p.atomic_text(f,p.history_transform(PASSWORD)); self.assertTrue(p.history_read(f.read_text())[0]); self.assertEqual(stat.S_IMODE(f.stat().st_mode),0o640); self.assertEqual(os.getxattr(f,'user.ahat-test'),b'fixture')
+            inode=f.stat().st_ino
+            p.atomic_text(f,p.history_transform(PASSWORD)); self.assertTrue(p.history_read(f.read_text())[0]); self.assertEqual(stat.S_IMODE(f.stat().st_mode),0o640); self.assertEqual(os.getxattr(f,'user.ahat-test'),b'fixture'); self.assertEqual(f.stat().st_ino,inode)
             link=Path(d)/'link'; link.symlink_to(f)
             with self.assertRaises(p.PolicyError): p.atomic_text(link,'bad')
     def test_atomic_validation_failure_preserves_original(self):
@@ -106,5 +128,28 @@ class PolicyTests(unittest.TestCase):
             def fail(_): raise p.PolicyError('fixture failure')
             with self.assertRaises(p.PolicyError): p.atomic_text(f,'after',fail)
             self.assertEqual(f.read_text(),'before'); self.assertEqual([x.name for x in Path(d).iterdir()],['test'])
+
+    def test_rc6_grub_variable_adds_valid_assignment(self):
+        source = 'GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\n'
+        result = p.grub_var_transform(source, 'GRUB_DISABLE_RECOVERY', 'true')
+        self.assertIn('GRUB_DISABLE_RECOVERY=true\n', result)
+        self.assertNotIn('GRUB_DISABLE_RECOVERY = true', result)
+        import subprocess
+        subprocess.run(['bash', '-n'], input=result, text=True, check=True)
+
+    def test_rc6_grub_variable_updates_existing_assignment(self):
+        source = "GRUB_DISABLE_RECOVERY='false'\nGRUB_TIMEOUT=5\n"
+        result = p.grub_var_transform(source, 'GRUB_DISABLE_RECOVERY', 'true')
+        self.assertEqual(result.count('GRUB_DISABLE_RECOVERY='), 1)
+        self.assertIn('GRUB_DISABLE_RECOVERY=true\n', result)
+
+    def test_rc6_grub_variable_rejects_duplicate_assignment(self):
+        source = 'GRUB_DISABLE_RECOVERY=false\nGRUB_DISABLE_RECOVERY=true\n'
+        with self.assertRaises(p.PolicyError):
+            p.grub_var_transform(source, 'GRUB_DISABLE_RECOVERY', 'true')
+
+    def test_rc6_grub_variable_rejects_unsupported_value(self):
+        with self.assertRaises(p.PolicyError):
+            p.grub_var_transform('GRUB_TIMEOUT=5\n', 'GRUB_DISABLE_RECOVERY', 'yes')
 
 if __name__=='__main__': unittest.main(verbosity=2)

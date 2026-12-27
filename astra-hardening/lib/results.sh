@@ -20,12 +20,12 @@ result_add() {
 
 results_summary() {
     local s
-    for s in PASS FIXED FAIL ERROR SKIP; do
+    for s in PASS FIXED FAIL REVIEW ERROR SKIP; do
         printf '%s=%s ' "$s" "${RESULT_COUNT[$s]:-0}"
     done
     printf '\nотчёт: %s\nжурнал: %s\nошибки: %s\n' "$REPORT_FILE" "$LOG_FILE" "$ERRORS_FILE"
 }
 
 results_ok() {
-    (( ${RESULT_COUNT[FAIL]:-0} + ${RESULT_COUNT[ERROR]:-0} + ${RESULT_COUNT[SKIP]:-0} == 0 ))
+    (( ${RESULT_COUNT[FAIL]:-0} + ${RESULT_COUNT[REVIEW]:-0} + ${RESULT_COUNT[ERROR]:-0} + ${RESULT_COUNT[SKIP]:-0} == 0 ))
 }

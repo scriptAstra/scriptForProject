@@ -20,6 +20,8 @@ report_generate() {
         awk -F'\t' '{printf "%-10s %-14s %-6s %s\n", $1, $2, $3, $4}' "$RESULTS_FILE"
         printf '\nПодтверждённые несоответствия:\n'
         awk -F'\t' '$3=="FAIL" {printf "[%s / %s] %s\n  Факт: %s; эталон: %s\n  Рекомендация: %s\n",$1,$2,$5,$7,$6,$8; n++} END {if(!n) print "Нет"}' "$RESULTS_FILE"
+        printf '\nПункты на согласование (REVIEW):\n'
+        awk -F'\t' '$3=="REVIEW" {printf "%s %s %s\n  Факт: %s; эталон: %s\n  Рекомендация: %s\n",$1,$2,$4,$7,$6,$8; n++} END {if(!n) print "Нет"}' "$RESULTS_FILE"
         printf '\nОшибки и пропуски итоговой проверки:\n'
         awk -F'\t' '$3=="ERROR" || $3=="SKIP" {print $1, $2, $3, $4, $8}' "$RESULTS_FILE"
         if [[ $MODE == apply ]]; then
@@ -28,7 +30,7 @@ report_generate() {
             awk -F'\t' '$3=="ERROR" {print $1, $2, $4, $8}' "$LOG_DIR/apply_$RUN_ID.tsv"
         fi
     } >"$REPORT_FILE" || return 1
-    awk -F'\t' '$3=="FAIL" || $3=="ERROR"' "$RESULTS_FILE" >"$ERRORS_FILE" || return 1
+    awk -F'\t' '$3=="FAIL" || $3=="REVIEW" || $3=="ERROR"' "$RESULTS_FILE" >"$ERRORS_FILE" || return 1
     if [[ $MODE == apply ]]; then
         awk -F'\t' 'BEGIN{OFS=FS} $3=="ERROR"{$4="[apply] " $4; print}' "$LOG_DIR/apply_$RUN_ID.tsv" >>"$ERRORS_FILE" || return 1
     fi

@@ -163,7 +163,8 @@ def lockout_read(text, key):
     values=[]
     for r in rows:
         opts=options(r[3]); values.append(opts.get(key,'absent'))
-        if 'per_user' in opts: return False,'per_user: требуется проверка индивидуальных политик'
+    # per_user controls tally-file handling; it does not prevent applying the
+    # common deny/unlock_time/even_deny_root policy. Preserve it unchanged.
     return all(v==wanted[key] for v in values), ', '.join(map(str,values))
 
 
@@ -173,14 +174,100 @@ def lockout_transform(text, allow_global=False):
     lines=text.splitlines(keepends=True)
     for i,control,module,args in rows:
         options(args)
-        if 'per_user' in args and not allow_global:
-            raise PolicyError('индивидуальные политики: требуется решение администратора')
-        keep=[a for a in args if a.partition('=')[0] not in wanted and not (allow_global and a == 'per_user')]
+        # Keep Astra's existing per_user option. It is not a request to migrate
+        # to a global policy and does not conflict with the table 11 values.
+        keep=[a for a in args if a.partition('=')[0] not in wanted]
         keep.extend(k if v is True else k+'='+v for k,v in wanted.items())
         lines[i]='auth '+control+' '+module+' '+' '.join(keep)+'\n'
     out=''.join(lines)
     if not all(lockout_read(out,k)[0] for k in wanted):
         raise PolicyError('проверка итогового faillock не пройдена')
+    return out
+
+
+def fstab_passno_transform(text):
+    out=[]
+    for line in text.splitlines(keepends=True):
+        stripped=line.strip()
+        if not stripped or stripped.startswith('#'):
+            out.append(line); continue
+        fields=stripped.split()
+        if len(fields) < 3 or fields[2] not in ('ext2','ext3','ext4','xfs','btrfs'):
+            out.append(line); continue
+        if len(fields) < 4:
+            raise PolicyError('неполная запись локальной ФС в fstab')
+        while len(fields) < 5: fields.append('0')
+        while len(fields) < 6: fields.append('0')
+        fields[5]='1' if fields[1]=='/' else '2'
+        out.append('\t'.join(fields)+'\n')
+    return ''.join(out)
+
+
+def fstab_vartmp_transform(text):
+    out=[]; found=0
+    for line in text.splitlines(keepends=True):
+        stripped=line.strip()
+        if not stripped or stripped.startswith('#'):
+            out.append(line); continue
+        fields=stripped.split()
+        if len(fields) >= 4 and fields[1]=='/var/tmp':
+            found += 1
+            if len(fields) < 6:
+                raise PolicyError('неполная запись /var/tmp в fstab')
+            opts=[x for x in fields[3].split(',') if x and x not in ('exec','suid','dev','noexec','nodev','nosuid')]
+            opts.extend(('noexec','nodev','nosuid'))
+            fields[3]=','.join(dict.fromkeys(opts))
+            out.append('\t'.join(fields)+'\n')
+        else:
+            out.append(line)
+    if found != 1:
+        raise PolicyError('в fstab должна быть ровно одна запись отдельной ФС /var/tmp')
+    return ''.join(out)
+
+
+AFICK_REQUIRED_PATHS = ('/boot','/bin','/sbin','/usr/bin','/usr/sbin','/lib','/usr/lib','/etc','/etc/pam.d','/etc/ssh','/etc/audit','/etc/parsec')
+
+
+def afick_paths_transform(text):
+    lines=text.splitlines(keepends=True)
+    active={line.strip().split()[0] for line in lines if line.strip() and not line.lstrip().startswith('#')}
+    missing=[path for path in AFICK_REQUIRED_PATHS if path not in active]
+    if not missing:
+        return text
+    if lines and not lines[-1].endswith('\n'):
+        lines[-1]+='\n'
+    lines.extend(path+'\n' for path in missing)
+    out=''.join(lines)
+    check={line.strip().split()[0] for line in out.splitlines() if line.strip() and not line.lstrip().startswith('#')}
+    if not set(AFICK_REQUIRED_PATHS).issubset(check):
+        raise PolicyError('не удалось внести полный перечень Afick')
+    return out
+
+
+def faildelay_transform(text, delay=3000000):
+    if not 100000 <= delay <= 10000000:
+        raise PolicyError('недопустимая задержка PAM')
+    lines=text.splitlines(keepends=True)
+    active=[i for i,line in enumerate(lines) if line.lstrip() and not line.lstrip().startswith('#') and re.match(r'^\s*auth\s+\S+\s+pam_faildelay[.]so(?:\s|$)',line)]
+    if len(active)>1:
+        raise PolicyError('несколько активных pam_faildelay; требуется ручная проверка')
+    if active:
+        i=active[0]
+        line=lines[i]
+        if re.search(r'\bdelay=[0-9]+',line):
+            line=re.sub(r'\bdelay=[0-9]+',f'delay={delay}',line)
+        else:
+            line=line.rstrip('\n')+f' delay={delay}\n'
+        lines[i]=line
+    else:
+        # Put the delay before the common authentication stack, preserving all
+        # existing controls and include ordering.
+        idx=next((i for i,line in enumerate(lines) if line.lstrip() and not line.lstrip().startswith('#') and re.match(r'^\s*auth\s',line)),0)
+        lines.insert(idx,f'auth required pam_faildelay.so delay={delay}\n')
+    out=''.join(lines)
+    found=re.findall(r'^\s*auth\s+\S+\s+pam_faildelay[.]so\s+.*?delay=([0-9]+)',out,re.M)
+    if found != [str(delay)]:
+        raise PolicyError('итоговая настройка pam_faildelay неоднозначна')
     return out
 
 
@@ -317,8 +404,42 @@ def grub_transform(text, token):
     return ''.join(lines)
 
 
+
+def grub_var_transform(text, key, value):
+    """Safely edit the one supported scalar in /etc/default/grub.
+
+    This file is sourced as shell code by grub-mkconfig. Generic key/value
+    writers that emit `KEY = value` create an invalid shell assignment.
+    Keep this operation deliberately narrow until other GRUB variables have
+    explicit policy and validation rules.
+    """
+    if key != 'GRUB_DISABLE_RECOVERY' or value not in ('true', 'false'):
+        raise PolicyError('неподдерживаемая переменная/значение GRUB')
+    lines = text.splitlines(keepends=True)
+    pattern = re.compile(r'^[ \t]*' + re.escape(key) + r'[ \t]*=')
+    hits = [i for i, line in enumerate(lines) if pattern.match(line)]
+    if len(hits) > 1:
+        raise PolicyError('повтор ' + key)
+    if hits:
+        i = hits[0]
+        if not re.fullmatch(
+            r"[ \t]*" + re.escape(key) +
+            r"[ \t]*=[ \t]*([\"']?)(?:true|false)\1[ \t]*(?:#[^\n]*)?(?:\n)?",
+            lines[i],
+        ):
+            raise PolicyError('сложное выражение ' + key + '; требуется ручная проверка')
+        lines[i] = f'{key}={value}\n'
+    else:
+        if lines and not lines[-1].endswith('\n'):
+            lines[-1] += '\n'
+        lines.append(f'{key}={value}\n')
+    out = ''.join(lines)
+    if len(re.findall(r'(?m)^[ \t]*' + re.escape(key) + r'[ \t]*=', out)) != 1:
+        raise PolicyError('итоговая конфигурация GRUB неоднозначна')
+    return out
+
 def atomic_text(path, text, validate=None):
-    """Replace existing regular file, preserve DAC/xattrs, validate candidate first."""
+    """Validate a candidate, then update the existing inode to retain PARSEC labels/xattrs."""
     path=Path(path)
     st=path.lstat()
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
@@ -327,33 +448,64 @@ def atomic_text(path, text, validate=None):
     data=text.encode('utf-8')
     if original == data:
         return
+    # Build and validate a disposable candidate, but do not replace the target
+    # inode: rename(2) can discard Astra/PARSEC labels attached to that inode.
     fd,name=tempfile.mkstemp(prefix='.'+path.name+'.ahat-',dir=path.parent)
     os.close(fd)
     tmp=Path(name)
+    target_fd=None
     try:
-        subprocess.run(['cp','--preserve=all','--',str(path),str(tmp)],check=True)
         tmp.write_bytes(data)
-        # cp may preserve read-only mode; the operator needs a proper admin context.
-        t=tmp.stat()
-        if (t.st_uid,t.st_gid,stat.S_IMODE(t.st_mode)) != (st.st_uid,st.st_gid,stat.S_IMODE(st.st_mode)):
-            raise PolicyError('метаданные DAC не сохранены')
-        a=set(os.listxattr(path)); b=set(os.listxattr(tmp))
-        if a!=b or any(os.getxattr(path,k)!=os.getxattr(tmp,k) for k in a):
-            raise PolicyError('расширенные атрибуты не сохранены')
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
         if validate is not None:
             validate(tmp)
-        now=path.lstat()
-        if (now.st_dev,now.st_ino,now.st_mode,now.st_uid,now.st_gid,now.st_mtime_ns)!=(st.st_dev,st.st_ino,st.st_mode,st.st_uid,st.st_gid,st.st_mtime_ns) or path.read_bytes()!=original:
+        target_fd=os.open(path, os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0))
+        now=os.fstat(target_fd)
+        chunks=[]
+        while True:
+            chunk=os.read(target_fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        current=b''.join(chunks)
+        if ((now.st_dev,now.st_ino,now.st_mode,now.st_uid,now.st_gid,now.st_mtime_ns) !=
+            (st.st_dev,st.st_ino,st.st_mode,st.st_uid,st.st_gid,st.st_mtime_ns) or current != original):
             raise PolicyError('файл изменён параллельно')
-        with tmp.open('rb') as f: os.fsync(f.fileno())
-        os.replace(tmp,path)
+        xattrs_before={k:os.getxattr(path,k) for k in os.listxattr(path)}
+        try:
+            os.ftruncate(target_fd, 0)
+            os.lseek(target_fd, 0, os.SEEK_SET)
+            view=memoryview(data)
+            while view:
+                written=os.write(target_fd, view)
+                if written <= 0:
+                    raise OSError('неполная запись конфигурации')
+                view=view[written:]
+            os.fsync(target_fd)
+            xattrs_after={k:os.getxattr(path,k) for k in os.listxattr(path)}
+            if xattrs_after != xattrs_before:
+                raise PolicyError('расширенные атрибуты изменились при записи; выполнен откат содержимого')
+        except Exception:
+            # Keep the original inode and restore the old bytes on any write/label error.
+            os.ftruncate(target_fd, 0)
+            os.lseek(target_fd, 0, os.SEEK_SET)
+            view=memoryview(original)
+            while view:
+                written=os.write(target_fd, view)
+                if written <= 0:
+                    raise OSError('не удалось восстановить исходное содержимое')
+                view=view[written:]
+            os.fsync(target_fd)
+            raise
     finally:
+        if target_fd is not None:
+            os.close(target_fd)
         tmp.unlink(missing_ok=True)
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['history-read','history-apply','history-plan','quality-read','quality-apply','quality-plan','lockout-read','lockout-apply','lockout-plan','kv-read','kv-apply','ssh-render','ssh-apply','grub-apply','su-read','su-apply','shell-block','limits-apply'])
+    p.add_argument('action',choices=['history-read','history-apply','history-plan','quality-read','quality-apply','quality-plan','lockout-read','lockout-apply','lockout-plan','kv-read','kv-apply','ssh-render','ssh-apply','grub-apply','grub-var-apply','su-read','su-apply','shell-block','limits-apply','faildelay-apply','afick-paths-apply','fstab-passno-apply','fstab-vartmp-apply'])
     p.add_argument('file',type=Path)
     p.add_argument('args',nargs='*')
     a=p.parse_args()
@@ -383,10 +535,23 @@ def main():
         elif a.action=='ssh-render': print(ssh_transform(data,dict(v.split('=',1) for v in a.args)),end='')
         elif a.action=='ssh-apply': ssh_apply_file(a.file,data,a.args[0]=='client',dict(v.split('=',1) for v in a.args[2:]),a.args[1])
         elif a.action=='grub-apply': atomic_text(a.file,grub_transform(data,a.args[0]))
+        elif a.action=='grub-var-apply':
+            if len(a.args) != 1: raise PolicyError('ожидался ровно один параметр KEY=value')
+            key, sep, value = a.args[0].partition('=')
+            if not sep: raise PolicyError('ожидался параметр KEY=value')
+            atomic_text(a.file,grub_var_transform(data,key,value),lambda p: subprocess.run(['bash','-n',str(p)],check=True))
         elif a.action=='su-read': print('yes' if su_read(data) else 'no')
         elif a.action=='su-apply': atomic_text(a.file,su_transform(data))
         elif a.action=='shell-block': atomic_text(a.file,shell_block_transform(data,a.args[0]),lambda p: subprocess.run(['bash','-n',str(p)],check=True))
         elif a.action=='limits-apply': atomic_text(a.file,limits_transform(data))
+        elif a.action=='faildelay-apply':
+            delay=int(a.args[0]) if a.args else 3000000
+            atomic_text(a.file,faildelay_transform(data,delay))
+        elif a.action=='afick-paths-apply': atomic_text(a.file,afick_paths_transform(data))
+        elif a.action=='fstab-passno-apply':
+            atomic_text(a.file,fstab_passno_transform(data),lambda p: subprocess.run(['findmnt','--verify','--tab-file',str(p)],check=True,stdout=subprocess.DEVNULL))
+        elif a.action=='fstab-vartmp-apply':
+            atomic_text(a.file,fstab_vartmp_transform(data),lambda p: subprocess.run(['findmnt','--verify','--tab-file',str(p)],check=True,stdout=subprocess.DEVNULL))
     except (OSError,ValueError,subprocess.CalledProcessError) as e:
         p.exit(1,f'policy_edit: {e}\n')
 

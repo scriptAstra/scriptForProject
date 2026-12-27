@@ -118,7 +118,7 @@ password_lockout_read() {
     else printf '%s\n' "$out"; fi
 }
 password_lockout_context_ok() {
-    [[ ${VM_CONSOLE_CONFIRMED:-no} == yes && ${SSH_ALT_ADMIN_CONFIRMED:-no} == yes && -n ${POLICY_ADMIN_USER:-} && $POLICY_ADMIN_USER != root ]] || return 1
+    [[ ${VM_CONSOLE_CONFIRMED:-no} == yes && -n ${POLICY_ADMIN_USER:-} && $POLICY_ADMIN_USER != root ]] || return 1
     valid_local_name "$POLICY_ADMIN_USER" || return 1
     id -nG "$POLICY_ADMIN_USER" 2>/dev/null | tr ' ' '\n' | grep -qx astra-admin
 }
@@ -130,6 +130,12 @@ password_lockout_apply() {
 }
 password_delay_read() {
     awk '$1=="auth" && $0 !~ /^[[:space:]]*#/ && $0 ~ /pam_faildelay[.]so/ {for(i=1;i<=NF;i++) if($i=="delay=3000000") ok=1} END{print ok?"3":"не подтверждено"}' /etc/pam.d/common-auth
+}
+password_delay_apply() {
+    local file=/etc/pam.d/common-auth
+    pam_library_present pam_faildelay.so || { log_error 'pam_faildelay.so отсутствует'; return 1; }
+    backup_file "$file" || return 1
+    policy_tool faildelay-apply "$file" 3000000 >>"$LOG_FILE" 2>&1
 }
 password_inactive_read() { useradd -D | awk -F= '$1=="INACTIVE" {print $2}'; }
 password_inactive_apply() {
@@ -178,7 +184,7 @@ module_password_run() {
         password_history_read password_history_apply 'Проверить наличие pam_pwhistory.so и корректность стека; после изменения отдельно испытать смену пароля на тестовой УЗ. pam-auth-update может пересоздать файл.' auto
     probe_reviewed "$lockout_approval" 'ПАР-15' 'PAM: число неудачных попыток' 5 'password_lockout_read deny' password_lockout_apply 'Настройка только уже существующего поддерживаемого стека faillock; проверить восстановительный доступ.' auto
     probe_reviewed "$lockout_approval" 'ПАР-16' 'PAM: счётчик действует для root' yes 'password_lockout_read even_deny_root' password_lockout_apply 'Проверить восстановительный доступ до включения блокировки root.' auto
-    probe 'ПАР-17' 'PAM: задержка после неудачной попытки (сек)' 3 password_delay_read 'Подтвердить штатную настройку задержки и фактическое поведение на стенде.'
+    probe_apply 'ПАР-17' 'PAM: задержка после неудачной попытки (сек)' 3 password_delay_read password_delay_apply 'Таблица 11: auth pam_faildelay.so delay=3000000; проверить фактическую задержку на тестовой УЗ.' auto
     probe_reviewed "$lockout_approval" 'ПАР-18' 'PAM: время разблокировки (сек)' 900 'password_lockout_read unlock_time' password_lockout_apply 'Проверить параметры faillock и испытать блокировку на тестовой УЗ.' auto
     probe_apply 'ПАР-14' 'Неактивность после истечения пароля (новые УЗ)' "${POLICY_PASS_INACTIVE:-30}" password_inactive_read password_inactive_apply 'Для существующих УЗ используйте только согласованный перечень MANAGED_USERS; см. модуль users.' auto
 }

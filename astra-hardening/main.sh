@@ -13,7 +13,7 @@ CONFIG_FILE="$BASE_DIR/config/reference.conf"
 LOG_DIR=${LOG_DIR:-/var/log/astra-hardening}
 BACKUP_ROOT=${BACKUP_ROOT:-/var/backups/astra-hardening}
 CURRENT_MODULE=main
-PROJECT_VERSION=2026.12.19-rc2
+PROJECT_VERSION=2026.12.27-rc6
 CONSOLE_ATTESTED=0
 
 
@@ -113,6 +113,7 @@ main() {
     check_os || { log_error "ОС не определена как Astra Linux (-f для обхода)"; exit 2; }
     config_load || exit 2
     [[ $CONSOLE_ATTESTED == 1 ]] && VM_CONSOLE_CONFIRMED=yes
+    resolve_policy_admin
     log_info "Astra Hardening $PROJECT_VERSION; эталон SHA-256: $(sha256sum "$CONFIG_FILE" | cut -d' ' -f1)"
     modules=${SELECTED_MODULES:-$MODULES}
     module_selection_validate "$modules" || { log_error "недопустимый/повторный модуль: $modules"; exit 2; }
@@ -150,9 +151,9 @@ main() {
     results_summary
     if [[ $MODE == apply ]]; then
         printf 'Фаза применения: '
-        awk -F'\t' 'BEGIN {n=split("PASS FIXED FAIL ERROR SKIP",s," ")} {c[$3]++} END {for(i=1;i<=n;i++) printf "%s=%d ",s[i],c[s[i]]; print ""}' "$LOG_DIR/apply_$RUN_ID.tsv"
+        awk -F'\t' 'BEGIN {n=split("PASS FIXED FAIL REVIEW ERROR SKIP",s," ")} {c[$3]++} END {for(i=1;i<=n;i++) printf "%s=%d ",s[i],c[s[i]]; print ""}' "$LOG_DIR/apply_$RUN_ID.tsv"
     fi
-    printf 'SKIP — требование не подтверждено; оцените причину пропуска.\n'
+    printf 'REVIEW — требуется согласование; SKIP — требование не подтверждено.\n'
     local total_seconds=$((SECONDS-start_seconds))
     printf 'Полное время запуска с экспортом: %s с (ПД-04).\n' "$total_seconds" | tee -a "$REPORT_FILE" || exit 2
     results_ok && { [[ $MODE != apply ]] || ! grep -q $'\tERROR\t' "$LOG_DIR/apply_$RUN_ID.tsv"; }

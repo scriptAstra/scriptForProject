@@ -57,7 +57,7 @@ def write_pdf(path, title, header, rows, run_id):
 
 def export(directory, run_id, mode):
     reports = [('compliance', 'Несоответствия и рекомендации', RESULT_HEADER,
-                [r for r in read_tsv(directory / f'results_{run_id}.tsv', RESULT_HEADER) if r[2] in ('FAIL', 'ERROR', 'SKIP')])]
+                [r for r in read_tsv(directory / f'results_{run_id}.tsv', RESULT_HEADER) if r[2] in ('FAIL', 'REVIEW', 'ERROR', 'SKIP')])]
     if mode == 'apply':
         phase = directory / f'apply_{run_id}.tsv'
         if phase.is_file():

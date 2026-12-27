@@ -49,13 +49,13 @@ module_kernel_run() {
     local line id key val flags
     for line in "${SYSCTL_REQS[@]}"; do
         IFS='|' read -r id key val flags <<<"$line"
-        req_gate "$id" "sysctl $key" "${flags//risky/}" || continue
+        req_gate "$id" "sysctl $key" "$flags" || continue
         if [[ ! -e /proc/sys/${key//.//} ]]; then
             req_skip "$id" "sysctl $key" "параметр отсутствует в ядре"
             continue
         fi
         local approval=yes
-        [[ $flags == *risky* || $key == kernel.kexec_load_disabled ]] && approval=${ENABLE_RISKY:-no}
+        [[ $flags == *risky* ]] && approval=${ENABLE_RISKY:-no}
         req_reviewed "$approval" "$id" "sysctl $key $val" \
             "kernel_sysctl_check $key $val" "kernel_sysctl_apply $key $val" \
             "$key" "$val" "sysctl -n $key" "Сверьте активное значение sysctl и переопределения в конфигурации sysctl: $key (эталон: $val)."
@@ -76,8 +76,18 @@ module_kernel_run() {
         fi
     done
 
-    probe 'УСТ-07' 'GRUB_DISABLE_RECOVERY в конфигурации' true kernel_recovery_read 'Согласовать отключение восстановления и альтернативный доступ; проверить сгенерированный GRUB и перезагрузку.'
+    probe_reviewed "${ENABLE_BOOT_APPLY:-no}" 'УСТ-07' 'GRUB_DISABLE_RECOVERY в конфигурации' true kernel_recovery_read kernel_recovery_apply 'Таблица 6: отключить recovery только при подтверждённой локальной консоли; после update-grub проверить загрузку.' auto
+    result_add 'УСТ-01' REVIEW 'Уровень защищённости ОС при установке' '/etc/astra_version' '«Максимальный» («Смоленск»)' "$(os_version)" 'Проверить редакцию и уровень защищённости в сведениях установщика/документации стенда; изменение выполняется переустановкой.'
+    result_add 'УСТ-02' REVIEW 'Разметка системных файловых систем' 'mount/fstab' '/boot вне LVM; отдельные /home, /var, /var/log, /var/log/audit, /tmp, /var/tmp' 'требуется ручная проверка' 'Проверить схему разделов и точки монтирования; изменение разметки не выполнять автоматически на рабочей системе.'
+    result_add 'УСТ-05' REVIEW 'Пароль загрузчика GRUB' 'GRUB superuser/password' 'пароль задан, длина не менее 8 символов' 'секрет не считывается' 'Проверить наличие GRUB superuser и PBKDF2-хеша без вывода самого хеша в отчёт.'
     [[ $MODE == apply ]] && kernel_finalize
+}
+
+kernel_recovery_apply() {
+    [[ -f $GRUB_FILE && ! -L $GRUB_FILE ]] || return 1
+    backup_file "$GRUB_FILE" || return 1
+    policy_tool grub-var-apply "$GRUB_FILE" GRUB_DISABLE_RECOVERY=true >>"$LOG_FILE" 2>&1 || return 1
+    GRUB_DIRTY=1
 }
 
 kernel_recovery_read() {

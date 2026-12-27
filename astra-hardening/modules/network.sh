@@ -1,8 +1,10 @@
 network_ufw_read() {
-    local out
-    if ! command -v ufw >/dev/null 2>&1; then printf 'not-installed\n'; return; fi
-    out=$(LC_ALL=C ufw status 2>/dev/null) || return 1
-    awk '/^Status:/ {print $2; found=1; exit} END {if (!found) exit 1}' <<< "$out"
+    # Astra Linux documents astra-ufw-control as the supported interface.
+    # Its is-enabled result is authoritative; `ufw status` remains useful for
+    # reviewing the actual rules and default policy below.
+    local astra_cmd=astra-ufw-control state
+    state=$(astra_control_read) || return 1
+    case $state in enabled) echo active;; disabled) echo inactive;; *) return 1;; esac
 }
 network_ufw_apply() {
     # Changing firewall rules may cut off remote administration.
@@ -15,18 +17,23 @@ network_ufw_apply() {
         log_warn 'UFW: не подтвержден доступ к консоли ВМ (VM_CONSOLE_CONFIRMED=yes)'
         return 1
     }
-    command -v ufw >/dev/null 2>&1 || return 1
+    command -v astra-ufw-control >/dev/null 2>&1 || { log_error 'astra-ufw-control отсутствует'; return 1; }
+    command -v ufw >/dev/null 2>&1 || { log_error 'ufw отсутствует; нельзя проверить правила'; return 1; }
     (( ${#POLICY_FIREWALL_RULES[@]} )) || { log_error "POLICY_FIREWALL_RULES не задан"; return 1; }
     backup_file /etc/ufw/user.rules || return 1
     backup_file /etc/ufw/user6.rules || return 1
     # Do not invent an allow rule for an unknown SSH port; operator must inspect rules.
     [[ ${FIREWALL_RULES_REVIEWED:-no} == yes ]] || return 1
-    ufw --force enable >/dev/null
+    astra-ufw-control enable >/dev/null
 }
 module_network_run() {
-    local advice='Проверьте используемый межсетевой экран, согласуйте разрешённые соединения и доступ к консоли ВМ. Для включения UFW нужны ENABLE_FIREWALL_APPLY=yes, VM_CONSOLE_CONFIRMED=yes и FIREWALL_RULES_REVIEWED=yes; проверьте также сами правила.'
+    local advice='Проверьте используемый межсетевой экран, согласуйте разрешённые соединения и доступ к консоли ВМ. Для включения UFW через astra-ufw-control нужны ENABLE_FIREWALL_APPLY=yes, VM_CONSOLE_CONFIRMED=yes и FIREWALL_RULES_REVIEWED=yes; проверьте также фактические правила и политику по умолчанию.'
     # The reference specifically targets UFW. It is not a universal firewall compliance check.
-    probe_reviewed "${ENABLE_FIREWALL_APPLY:-no}" XLSX-205 'Состояние UFW' active network_ufw_read network_ufw_apply "$advice" auto
+    if (( ${#POLICY_FIREWALL_RULES[@]} )); then
+        probe_reviewed "${ENABLE_FIREWALL_APPLY:-no}" XLSX-205 'Состояние UFW' active network_ufw_read network_ufw_apply "$advice" auto
+    else
+        result_add 'XLSX-205' REVIEW 'Состояние UFW: применение ожидает утверждённых правил' 'astra-ufw-control' 'active' "$(network_ufw_read 2>/dev/null || echo неизвестно)" 'Сначала заполнить POLICY_FIREWALL_RULES и проверить доступ по SSH/NTP/DNS; без списка правил firewall не включается.'
+    fi
     network_extra_run
     astra_rule "${ENABLE_ASTRA_CONTROLS_APPLY:-no}" 'СЕТ-07' astra-noautonet-control enabled
     if (( ${#POLICY_WIRELESS_BLACKLIST[@]} )); then
@@ -35,7 +42,13 @@ module_network_run() {
             if [[ ! $driver =~ ^[A-Za-z0-9_-]+$ ]]; then result_add 'СЕТ-11' ERROR 'некорректное имя драйвера'; continue; fi
             probe "СЕТ-11-$driver" "Blacklist и отсутствие загруженного модуля $driver" yes "wireless_blacklist_read $driver" 'Согласовать аппаратную конфигурацию; не выгружать драйвер автоматически.'
         done
-    else req_skip 'СЕТ-11' 'Беспроводные модули' 'список драйверов зависит от оборудования'; fi
+    else
+        if wireless_hardware_present; then
+            result_add 'СЕТ-11' REVIEW 'Список беспроводных драйверов не задан' 'modprobe blacklist' 'драйверы ненужных беспроводных устройств внесены в blacklist' 'не определено' 'Проверить оборудование и утвердить перечень драйверов; не отключать произвольные модули.'
+        else
+            result_add 'СЕТ-11' PASS 'Беспроводные модули: неприменимо' 'Wi-Fi/Bluetooth' 'беспроводное оборудование отсутствует' 'оборудование не обнаружено' 'На виртуальной машине беспроводной адаптер не обнаружен; при переносе на физическую ВС проверить заново.'
+        fi
+    fi
 }
 
 network_default_read() {
@@ -70,8 +83,8 @@ network_extra_run() {
         probe 'СЕТ-10' 'Исключения UFW' approved network_rules_read 'Сверить точные правила с перечнем организации; не добавлять и не удалять правила без проверки SSH/NTP/DNS и консоли.'
         probe_reviewed "${ENABLE_FIREWALL_APPLY:-no}" 'СЕТ-09' 'Политика UFW по умолчанию' 'deny incoming; deny outgoing' network_default_read network_defaults_apply 'Только после проверки согласованных исключений и консоли.' auto
     else
-        req_skip 'СЕТ-10' 'Исключения UFW' 'POLICY_FIREWALL_RULES не задан'
-        probe 'СЕТ-09' 'Политика UFW по умолчанию' 'deny incoming; deny outgoing' network_default_read 'Сначала согласовать правила SSH/NTP/DNS и заполнить POLICY_FIREWALL_RULES.'
+        result_add 'СЕТ-10' REVIEW 'Исключения UFW не заданы' 'UFW rules' 'SSH/2222 только с адресов администрирования; NTP/123 и DNS/53 к серверам организации' 'POLICY_FIREWALL_RULES пуст' 'Внести адреса из сетевого регламента. До этого firewall не включать, чтобы не потерять доступ и сетевые службы.'
+        result_add 'СЕТ-09' REVIEW 'Политика UFW по умолчанию: ожидает утверждённых исключений' 'ufw default' 'deny incoming; deny outgoing' "$(network_default_read 2>/dev/null || echo неизвестно)" 'После заполнения POLICY_FIREWALL_RULES применить default deny и повторить аудит.'
     fi
 }
 
@@ -79,4 +92,14 @@ wireless_blacklist_read() {
     local driver=$1 config
     config=$(modprobe -c 2>/dev/null) || return 1
     if grep -Eq "^blacklist[[:space:]]+$driver([[:space:]]|$)" <<< "$config" && [[ ! -d /sys/module/${driver//-/_} ]]; then echo yes; else echo no; fi
+}
+
+wireless_hardware_present() {
+    [[ -d /sys/class/net ]] || return 1
+    local n
+    for n in /sys/class/net/*; do
+        [[ -e $n/wireless ]] && return 0
+    done
+    command -v iw >/dev/null 2>&1 && iw dev 2>/dev/null | grep -q '^phy#' && return 0
+    return 1
 }

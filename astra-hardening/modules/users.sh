@@ -28,14 +28,16 @@ module_users_run() {
     req_reviewed "${ENABLE_SUDO_POLICY_APPLY:-no}" "2.2.1(б)" "Группа wheel: root и разрешённые для su пользователи" \
         users_wheel_check users_wheel_apply
     req_reviewed "${ENABLE_PERMISSION_APPLY:-no}" "2.3.10" "Файлы истории и настроек оболочки, .rhosts: go-rwx" \
-        "perm_check 077 list_home_dotfiles" "perm_apply 077 list_home_dotfiles"
+        "perm_check 077 list_home_dotfiles" "perm_apply 077 list_home_dotfiles" \
+        'домашние файлы истории/оболочки' 'без прав group/other' "perm_report 077 list_home_dotfiles" \
+        'Проверяются фактические цели ссылок; при применении меняются только метаданные целевого файла. Проверьте перечень перед массовым изменением.'
     req_reviewed "${ENABLE_PERMISSION_APPLY:-no}" "2.3.11" "Домашние каталоги: 700" \
         "perm_check 077 list_homes" "perm_apply 077 list_homes"
     managed_accounts_run
-    probe_reviewed "${ENABLE_ROOT_LOCK_APPLY:-no}" 'УЗ-02' 'Пароль root заблокирован' locked users_root_state users_root_lock 'Только при подтверждённом альтернативном администраторе, доступе к консоли и снимке; не удалять пароль отдельно.' auto
+    probe_reviewed "${ENABLE_ROOT_LOCK_APPLY:-no}" 'УЗ-02' 'Пароль root заблокирован' locked users_root_state users_root_lock 'Только при подтверждённой локальной консоли (-C) и существующей УЗ astra-admin; не удалять пароль отдельно.' auto
     if [[ -n ${POLICY_ADMIN_USER:-} ]]; then
         probe 'УЗ-03' 'Администратор входит в astra-admin' yes users_admin_read 'Проверьте штатную административную УЗ и её мандатный контекст; автоматическое предоставление привилегий запрещено.'
-    else req_skip 'УЗ-03' 'Административная УЗ' 'POLICY_ADMIN_USER не задан'; fi
+    else result_add 'УЗ-03' REVIEW 'Административная УЗ не определена' 'astra-admin' 'существующий администратор состоит в astra-admin' 'не определено' 'Проверить состав группы astra-admin и указать существующую УЗ; программа не создаёт и не повышает привилегии.'; fi
 }
 
 # Provision explicitly listed local ordinary users; never set a password in an
@@ -98,7 +100,7 @@ managed_account_apply() {
 managed_accounts_run() {
     local u seen=' '
     if (( ${#MANAGED_USERS[@]} == 0 )); then
-        req_skip 'УЗ-СОЗДАНИЕ' 'Создание и настройка локальных учётных записей' 'MANAGED_USERS не задан; укажите согласованный список'
+        result_add 'УЗ-СОЗДАНИЕ' REVIEW 'Список управляемых локальных УЗ не задан' 'MANAGED_USERS' 'список из задания/эталона' 'пусто' 'Указать согласованный список локальных УЗ; не создавать пользователей с вымышленными именами.'
         return 0
     fi
     for u in "${MANAGED_USERS[@]}"; do
@@ -115,7 +117,7 @@ users_root_state() {
     awk -F: '$1=="root" {print ($2 ~ /^!/ || $2 ~ /^\*/ ? "locked" : "not-locked"); found=1} END{if(!found) exit 1}' /etc/shadow
 }
 users_root_lock() {
-    [[ ${SSH_ALT_ADMIN_CONFIRMED:-no} == yes && -n ${POLICY_ADMIN_USER:-} && $POLICY_ADMIN_USER != root ]] || return 1
+    [[ ${VM_CONSOLE_CONFIRMED:-no} == yes && -n ${POLICY_ADMIN_USER:-} && $POLICY_ADMIN_USER != root ]] || return 1
     id -nG "$POLICY_ADMIN_USER" | tr ' ' '\n' | grep -qx astra-admin || return 1
     backup_file /etc/shadow || return 1
     passwd -l root

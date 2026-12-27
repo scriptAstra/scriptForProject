@@ -74,7 +74,9 @@ module_integrity_run() {
     req_reviewed "${ENABLE_BROAD_PERMISSION_APPLY:-no}" "2.3.3" "Файлы, вызываемые из заданий cron: go-w" \
         "perm_check 022 list_cron_targets" "perm_apply 022 list_cron_targets"
     req_reviewed "${ENABLE_BROAD_PERMISSION_APPLY:-no}" "2.3.5" "Скрипты /etc/rc*.d и файлы .service: o-w" \
-        "perm_check 002 list_static_scripts" "perm_apply 002 list_static_scripts"
+        "perm_check 002 list_static_scripts" "perm_apply 002 list_static_scripts" \
+        'цели скриптов /etc/rc*.d и файлов .service' 'без права записи для other' "perm_report 002 list_static_scripts" \
+        'Символические ссылки SysV проверяются по целевому файлу; права самих ссылок не меняются. Проверьте список целей перед применением.'
     req_reviewed "${ENABLE_BROAD_PERMISSION_APPLY:-no}" "2.3.6(а)" "Скрипты cron: go-w, сохраняются биты исполнения" \
         "perm_check 022 list_cron_periodic_scripts" "perm_apply 022 list_cron_periodic_scripts"
     req_reviewed "${ENABLE_BROAD_PERMISSION_APPLY:-no}" "2.3.6(б)" "Системные файлы-расписания cron: go-w" \
@@ -150,9 +152,45 @@ afick_paths_read() {
     done
     [[ -z $missing ]] && echo 'явные записи обнаружены' || printf 'не найдены явные записи: %s\n' "$missing"
 }
+afick_database_path() {
+    if [[ -n ${AFICK_TRUSTED_DB:-} ]]; then printf '%s\n' "$AFICK_TRUSTED_DB"; return 0; fi
+    [[ -r /etc/afick.conf ]] || return 1
+    awk -F'[=[:space:]]+' '$0 !~ /^[[:space:]]*#/ && ($1=="database" || $1=="dbfile" || $1=="database_file") {gsub(/["\047]/,"",$2); if($2 ~ /^\//) {print $2; exit}}' /etc/afick.conf
+}
+afick_database_files_present() {
+    local db=$1
+    # Afick may use a single-file backend or a DBM backend with sidecar files.
+    # Do not assume that the configured database prefix is itself a regular file.
+    [[ -f $db && ! -L $db && -s $db ]] && return 0
+    [[ -f ${db}.dir && ! -L ${db}.dir && -s ${db}.dir &&
+       -f ${db}.pag && ! -L ${db}.pag && -s ${db}.pag &&
+       -f ${db}.ctr && ! -L ${db}.ctr && -s ${db}.ctr ]]
+}
 afick_database_read() {
-    [[ -n ${AFICK_TRUSTED_DB:-} ]] || { echo 'не задан доверенный путь базы'; return; }
-    [[ -f $AFICK_TRUSTED_DB && ! -L $AFICK_TRUSTED_DB && -s $AFICK_TRUSTED_DB ]] && echo present || echo absent
+    local db
+    db=$(afick_database_path) || { echo 'путь базы не найден в afick.conf'; return; }
+    if afick_database_files_present "$db"; then echo present; else echo absent; fi
+}
+afick_paths_apply() {
+    [[ -f /etc/afick.conf && ! -L /etc/afick.conf ]] || return 1
+    backup_file /etc/afick.conf || return 1
+    policy_tool afick-paths-apply /etc/afick.conf >>"$LOG_FILE" 2>&1
+}
+afick_database_apply() {
+    local db
+    command -v afick >/dev/null 2>&1 || { log_error 'Afick не установлен'; return 1; }
+    db=$(afick_database_path) || { log_error 'Afick: путь базы не найден в /etc/afick.conf'; return 1; }
+    [[ $db == /* && $db != *'/../'* ]] || { log_error 'Afick: небезопасный путь базы'; return 1; }
+    if afick_database_files_present "$db"; then
+        log_info 'Afick: существующая база сохранена; переинициализация запрещена'
+        return 0
+    fi
+    backup_file /etc/afick.conf || return 1
+    afick -i >>"$LOG_FILE" 2>&1 || { log_error 'Afick: инициализация базы завершилась ошибкой'; return 1; }
+    afick_database_files_present "$db" || { log_error "Afick не создал ожидаемую базу $db (или DBM sidecar-файлы)"; return 1; }
+    # -k returns non-zero when it finds filesystem differences; that is not
+    # proof that initialization failed. -p is a read-only database-open check.
+    afick -p >/dev/null 2>&1 || { log_error 'Afick: созданная база не открывается для чтения'; return 1; }
 }
 afick_schedule_read() {
     local f
@@ -184,11 +222,17 @@ integrity_standard_run() {
     files=(); for f in /var/log/audit/audit.log.*; do [[ -f $f && ! -L $f ]] && files+=("$f"); done
     if (( ${#files[@]} )); then file_exact_rule 'ФАЙ-19' 440 root:adm "${files[@]}"; else req_skip 'ФАЙ-19' 'Ротированные журналы' 'на момент проверки отсутствуют'; fi
     probe 'ЦЕЛ-01' 'Пакет Afick' installed afick_installed_read 'Установить только из разрешённого репозитория Astra.'
-    probe 'ЦЕЛ-02' 'Явные пути в afick.conf' 'явные записи обнаружены' afick_paths_read 'Дополнительно проверить эффективный охват, правила исключений и список автозагрузки. Не считать наличие строк доказательством работы Afick.'
-    probe 'ЦЕЛ-03' 'Файл доверенной базы Afick' present afick_database_read 'Базу формировать только на проверенном эталонном образе; подтвердить её происхождение и выполнить штатное сравнение. Автоматическая переинициализация запрещена.'
+    probe_reviewed "${ENABLE_AFICK_APPLY:-yes}" 'ЦЕЛ-02' 'Явные пути в afick.conf' 'явные записи обнаружены' afick_paths_read afick_paths_apply 'Таблица 16: добавить перечень критичных каталогов; проверить эффективный охват и исключения Afick.' auto
+    probe_reviewed "${ENABLE_AFICK_APPLY:-yes}" 'ЦЕЛ-03' 'Файл базы контрольных сумм Afick' present afick_database_read afick_database_apply 'База создаётся только при отсутствии существующей базы; существующая доверенная база не перезаписывается.' auto
     probe 'ЦЕЛ-04' 'Задание периодического запуска Afick' present afick_schedule_read 'Подтвердить фактическое выполнение задания и отсутствие ошибок; при systemd timer проверить отдельно.'
-    probe 'УСТ-03' 'Опции отдельной ФС /var/tmp' 'noexec,nodev,nosuid' integrity_vartmp_read 'Требуется отдельная ФС и согласованное изменение fstab; не перемонтировать рабочую систему автоматически.'
-    probe 'УСТ-04' 'Поле passno для локальных проверяемых ФС' yes integrity_fstab_read 'Не менять fstab без анализа типа ФС и способа загрузки. Исключения для swap, сетевых и псевдо-ФС.'
+    local vartmp_state
+    vartmp_state=$(integrity_vartmp_read 2>/dev/null || echo 'нет отдельной ФС')
+    if [[ $vartmp_state == 'нет отдельной ФС' ]]; then
+        result_add 'УСТ-03' REVIEW 'Для /var/tmp не выделена отдельная ФС' '/var/tmp' 'отдельная ФС с noexec,nodev,nosuid' "$vartmp_state" 'Проверить разметку по таблице 6; отдельный раздел нельзя безопасно создать изменением fstab.'
+    else
+        probe_reviewed "${ENABLE_BOOT_APPLY:-no}" 'УСТ-03' 'Опции отдельной ФС /var/tmp' 'noexec,nodev,nosuid' integrity_vartmp_read integrity_vartmp_apply 'Таблица 6: обновить fstab и перемонтировать только существующую отдельную ФС; после изменения проверить доступность временных каталогов.' auto
+    fi
+    probe_reviewed "${ENABLE_BOOT_APPLY:-no}" 'УСТ-04' 'Поле passno для локальных проверяемых ФС' yes integrity_fstab_read integrity_fstab_apply 'Таблица 6: root=1, остальные ext2/3/4, xfs, btrfs=2; swap, сетевые и псевдо-ФС не меняются.' auto
 }
 integrity_vartmp_read() {
     local opts
@@ -197,6 +241,24 @@ integrity_vartmp_read() {
 }
 integrity_fstab_read() {
     awk '$0 !~ /^[[:space:]]*#/ && NF && $3 ~ /^(ext[234]|xfs|btrfs)$/ {n++; if(NF<6 || ($2=="/" && $6!=1) || ($2!="/" && $6!=2)) {bad=1; printf "%s=%s; ",$2,$6}} END{if(!n)print "нет проверяемых ФС"; else if(!bad) print "yes"; else print "проверить passno"}' /etc/fstab
+}
+integrity_fstab_apply() {
+    [[ ${VM_CONSOLE_CONFIRMED:-no} == yes && -f /etc/fstab && ! -L /etc/fstab ]] || return 1
+    backup_file /etc/fstab || return 1
+    policy_tool fstab-passno-apply /etc/fstab >>"$LOG_FILE" 2>&1
+}
+integrity_vartmp_apply() {
+    [[ ${VM_CONSOLE_CONFIRMED:-no} == yes && -f /etc/fstab && ! -L /etc/fstab ]] || return 1
+    [[ -n $(findmnt -rn --mountpoint /var/tmp -o SOURCE 2>/dev/null) ]] || return 1
+    backup_file /etc/fstab || return 1
+    policy_tool fstab-vartmp-apply /etc/fstab >>"$LOG_FILE" 2>&1 || return 1
+    if ! mount -o remount,noexec,nodev,nosuid /var/tmp >>"$LOG_FILE" 2>&1; then
+        local backup="$BACKUP_DIR/etc/fstab"
+        [[ -f $backup ]] && cat -- "$backup" >/etc/fstab
+        log_error 'не удалось перемонтировать /var/tmp; fstab восстановлен из резервной копии'
+        return 1
+    fi
+    [[ $(integrity_vartmp_read) == 'noexec,nodev,nosuid' ]]
 }
 
 integrity_umask_apply() {

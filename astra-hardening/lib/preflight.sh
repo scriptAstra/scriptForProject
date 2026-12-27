@@ -61,7 +61,7 @@ preflight_command() {
     if command -v "$name" >/dev/null 2>&1; then preflight_note OK "$id" "доступна утилита $name"; else preflight_note "$severity" "$id" "утилита $name отсутствует; установка автоматически не выполняется"; fi
 }
 preflight_run() {
-    local severity=WARN f raw out version item m flag
+    local severity=WARN f raw out version item m flag astra_cmd
     PREFLIGHT_BLOCKS=0
     PREFLIGHT_FILE="$LOG_DIR/preflight_$RUN_ID.tsv"
     MANIFEST_FILE="$LOG_DIR/source_manifest_$RUN_ID.txt"
@@ -85,14 +85,19 @@ preflight_run() {
         raw=$(LC_ALL=C pdp-id --ilevel 2>/dev/null) || raw='не удалось прочитать'
         if integrity_level_is_high "$raw"; then preflight_note OK ПО-02/ПД-02 'уровень целостности 63 (как в успешном испытании команды)'; else preflight_note "$severity" ПО-02/ПД-02 "не подтверждён уровень 63: $raw; используйте штатный разрешённый административный сеанс"; fi
         for item in astra-mic-control astra-mac-control; do
-            if out=$(LC_ALL=C "$item" status 2>/dev/null) && [[ ${out,,} == active ]]; then preflight_note OK ОС-02 "$item: active"; else preflight_note "$severity" ОС-02 "$item: активность не подтверждена; не отключать и не изменять механизм автоматически"; fi
+            astra_cmd=$item
+            if out=$(LC_ALL=C astra_control_read) && [[ $out == enabled ]]; then
+                preflight_note OK ОС-02 "$item: active"
+            else
+                preflight_note "$severity" ОС-02 "$item: активность не подтверждена; не отключать и не изменять механизм автоматически"
+            fi
         done
     else
         preflight_note WARN ОС-02 'мандатный контекст не проверяется вне Astra Linux'
     fi
     if [[ $MODE == apply ]]; then
         if [[ ${VM_CONSOLE_CONFIRMED:-no} == yes ]]; then preflight_note OK ПД-03 'оператор подтвердил доступ к консоли и восстановлению'; else preflight_note BLOCK ПД-03 'нет подтверждения консольного доступа (ключ -C или VM_CONSOLE_CONFIRMED=yes)'; fi
-        for flag in ENABLE_RISKY ENABLE_FIREWALL_APPLY ENABLE_PAM_APPLY ENABLE_PAM_LOCKOUT_APPLY ENABLE_ACCOUNT_APPLY ENABLE_PERMISSION_APPLY ENABLE_BROAD_PERMISSION_APPLY ENABLE_AUDIT_CONFIG_APPLY ENABLE_NETWORK_SYSCTL_APPLY ENABLE_TIME_APPLY ENABLE_SSH_APPLY ENABLE_BOOT_APPLY ENABLE_ASTRA_CONTROLS_APPLY ENABLE_ROOT_LOCK_APPLY ENABLE_SUDO_POLICY_APPLY ENABLE_AUDIT_SERVICE_APPLY ENABLE_SESSION_POLICY_APPLY PAM_GLOBAL_LOCKOUT_APPROVED NTP_SOURCE_REVIEWED FIREWALL_RULES_REVIEWED SSH_ALT_ADMIN_CONFIRMED LOCK_EMPTY_PASSWORD_ACCOUNTS MANAGE_EXISTING_USERS; do
+        for flag in ENABLE_RISKY ENABLE_FIREWALL_APPLY ENABLE_PAM_APPLY ENABLE_PAM_LOCKOUT_APPLY ENABLE_ACCOUNT_APPLY ENABLE_PERMISSION_APPLY ENABLE_BROAD_PERMISSION_APPLY ENABLE_AUDIT_CONFIG_APPLY ENABLE_NETWORK_SYSCTL_APPLY ENABLE_TIME_APPLY ENABLE_SSH_APPLY ENABLE_BOOT_APPLY ENABLE_ASTRA_CONTROLS_APPLY ENABLE_ROOT_LOCK_APPLY ENABLE_SUDO_POLICY_APPLY ENABLE_AUDIT_SERVICE_APPLY ENABLE_SESSION_POLICY_APPLY PAM_GLOBAL_LOCKOUT_APPROVED NTP_SOURCE_REVIEWED FIREWALL_RULES_REVIEWED LOCK_EMPTY_PASSWORD_ACCOUNTS MANAGE_EXISTING_USERS; do
             case ${!flag:-no} in yes|no) preflight_note OK ВХ-02 "$flag=${!flag:-no}";; *) preflight_note BLOCK ВХ-02 "недопустимое значение $flag, ожидается yes/no";; esac
         done
     fi
@@ -104,21 +109,22 @@ preflight_run() {
     fi
     if preflight_selected network; then
         preflight_command СЕТ-01 sysctl WARN
-        preflight_command СЕТ-08 ufw WARN
+        preflight_command СЕТ-08 astra-ufw-control WARN
+        preflight_command СЕТ-08a ufw WARN
         (( ${#POLICY_FIREWALL_RULES[@]} )) || preflight_note WARN СЕТ-10 'правила организации не заданы; межсетевой экран не перенастраивается'
     fi
     if preflight_selected ssh; then
         preflight_command ПО-06 sshd WARN
         (( ${#POLICY_SSH_USERS[@]} )) || preflight_note WARN SSH-03 'список разрешённых SSH-пользователей не задан'
-        [[ -n ${POLICY_SSH_ADMIN:-} && ${SSH_ALT_ADMIN_CONFIRMED:-no} == yes ]] || preflight_note WARN ПД-03 'альтернативный администратор SSH не подтверждён; изменения серверного SSH не разрешены'
+        [[ -n ${POLICY_SSH_ADMIN:-} && ${VM_CONSOLE_CONFIRMED:-no} == yes ]] || preflight_note WARN ПД-03 'не определена существующая УЗ astra-admin или не подтверждена локальная консоль; изменения SSH не разрешены'
     fi
     if preflight_selected password; then
         preflight_command ПАР-14 useradd WARN
-        [[ ${ENABLE_PAM_LOCKOUT_APPLY:-no} == yes ]] || preflight_note WARN ПАР-15/16/18 'смена политики блокировки требует отдельного подтверждения альтернативного входа'
+        [[ ${ENABLE_PAM_LOCKOUT_APPLY:-no} == yes && -n ${POLICY_ADMIN_USER:-} ]] || preflight_note WARN ПАР-15/16/18 'нужна существующая административная УЗ astra-admin и подтверждённая консоль'
     fi
     if preflight_selected users; then
         for item in getent useradd chage; do preflight_command УЗ-СОЗДАНИЕ "$item" WARN; done
-        (( ${#MANAGED_USERS[@]} )) || preflight_note WARN УЗ-СОЗДАНИЕ 'MANAGED_USERS пуст; не создаются вымышленные пользователи'
+        (( ${#MANAGED_USERS[@]} )) || preflight_note WARN УЗ-СОЗДАНИЕ 'MANAGED_USERS пуст; тестовая УЗ не создаётся автоматически'
         for item in "${MANAGED_USERS[@]}"; do
             if ! valid_local_name "$item" || [[ $item == root ]]; then preflight_note BLOCK УЗ-СОЗДАНИЕ 'некорректное имя в списке MANAGED_USERS'; fi
         done

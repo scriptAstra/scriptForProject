@@ -43,20 +43,21 @@ RESULT_COUNT=([PASS]=3); results_ok
 RESULT_COUNT=([PASS]=3 [SKIP]=1); expect_fail results_ok
 RESULT_COUNT=([PASS]=3 [ERROR]=1); expect_fail results_ok
 RESULT_COUNT=([PASS]=3 [FAIL]=1); expect_fail results_ok
-# NTP command must not run when approved source is absent or not reviewed.
+RESULT_COUNT=([PASS]=3 [REVIEW]=1); expect_fail results_ok
+# Table 9 separates automatic NTP client enablement (ВРМ-02) from the
+# organization-specific trusted source (ВРМ-01). Enabling the client must not
+# invent or rewrite a server address.
 timedatectl(){ printf '%s\n' "$*" >> "$work/trace"; }
 POLICY_NTP_SERVER=''; NTP_SOURCE_REVIEWED=no
-expect_fail time_ntp_enable
-[[ ! -e $work/trace ]]
-POLICY_NTP_SERVER='ntp.example.invalid'; expect_fail time_ntp_enable
-[[ ! -e $work/trace ]]
-NTP_SOURCE_REVIEWED=yes; time_ntp_enable
+time_ntp_enable
 [[ $(cat "$work/trace") == 'set-ntp true' ]]
 # Test server SSH approval selection without reading/changing host configuration.
 probe_reviewed(){ printf '%s\n' "$1" >> "$work/approvals"; }
 log_warn(){ :; }
 MODE=apply; ENABLE_SSH_APPLY=yes; VM_CONSOLE_CONFIRMED=yes; SSH_ALT_ADMIN_CONFIRMED=no
+POLICY_SSH_ADMIN=admin
+ssh_admin_confirmed(){ return 0; } # local console/admin recovery is the project's PD-03 gate
 ssh_rule SSH-05 server MaxAuthTries 4
 ssh_rule SSH-09 client ServerAliveInterval 15
-[[ $(cat "$work/approvals") == $'no\nyes' ]]
-echo 'OK: RC2 status regression, selection validation, integrity gate, exit semantics, NTP/SSH approval (mocked)'
+[[ $(cat "$work/approvals") == $'yes\nyes' ]]
+echo 'OK: RC2 status regression, selection validation, integrity gate, exit semantics, NTP/SSH policy (mocked)'
